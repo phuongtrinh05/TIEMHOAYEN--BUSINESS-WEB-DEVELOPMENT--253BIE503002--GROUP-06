@@ -242,7 +242,9 @@ else {
     process.env.APPS_SCRIPT_MARKETING_URL = 'https://script.google.com/macros/s/test-deployment/exec';
     process.env.APPS_SCRIPT_MARKETING_SECRET = 'test-marketing-secret-at-least-32-characters';
     const original = globalThis.fetch; let sentBody = '';
-    globalThis.fetch = (async (_url: any, options: any) => {
+    globalThis.fetch = (async (url: any, options: any) => {
+      // Chỉ giả lập lời gọi Apps Script; các lời gọi HTTP tới API thử của chính test phải đi qua fetch thật.
+      if (!String(url).includes('script.google.com')) return original(url, options);
       sentBody = JSON.parse(JSON.parse(options.body).payload).body;
       return new Response(JSON.stringify({ ok: true, code: 'SENT' }), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof fetch;
@@ -261,9 +263,11 @@ else {
     }
   });
   test('marketing notification content is private even if another customer id is supplied', async () => {
-    const anonymous = await request('/notifications?customerId=C1', 'GET', undefined, {}); assert.equal(anonymous.data.notifications.length, 0);
+    const anonymous = await request('/notifications?customerId=C1', 'GET', undefined, {}); assert.equal(anonymous.status, 401); // khách ẩn danh không đọc được thông báo cá nhân (chỉ có /notifications/public)
     const own = await request('/notifications?customerId=C1', 'GET', undefined, { 'x-order-access': memberToken }); assert.ok(own.data.notifications.length > 0);
-    const other = await request('/notifications?customerId=C3', 'GET', undefined, { 'x-order-access': memberToken }); assert.equal(other.data.notifications.length, 0);
+    const other = await request('/notifications?customerId=C3', 'GET', undefined, { 'x-order-access': memberToken });
+    // customerId gửi lên bị bỏ qua: luôn chỉ trả thông báo của chủ phiên (C1), không lộ thông báo của C3.
+    assert.deepEqual(other.data.notifications, own.data.notifications);
   });
   test('email retries reuse exact text and Apps Script request id, report accepted rather than delivered', async () => {
     const t = template('TE', { KENH_GUI: 'email' }), c = config('CE', 'TE');

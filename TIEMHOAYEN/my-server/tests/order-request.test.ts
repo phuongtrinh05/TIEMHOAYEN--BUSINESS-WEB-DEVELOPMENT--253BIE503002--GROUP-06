@@ -2,11 +2,21 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 
-// Lịch giao hợp lệ theo quy tắc mới: trong 06:30–22:00, từ 5 giờ tới dưới 24 giờ kể từ lúc chạy test.
+// Lịch giao hợp lệ theo quy tắc mới: trong 06:30–22:00, còn ít nhất 5 giờ LÀM VIỆC (mốc chặn là 4 giờ làm việc,
+// đêm không tính) và dưới 24 giờ kể từ lúc chạy test. Đếm theo giờ làm việc nên test không phụ thuộc giờ chạy trong ngày.
 const soonDelivery = (() => {
-  let at = new Date(Math.ceil((Date.now() + 5 * 3600_000) / 1800_000) * 1800_000);
+  const now = Date.now();
+  let at = new Date(Math.ceil((now + 5 * 3600_000) / 1800_000) * 1800_000);
   const vn = (d: Date) => Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d).map(p => [p.type, p.value]));
-  while (Number(vn(at).hour) < 8 || Number(vn(at).hour) > 21) at = new Date(at.getTime() + 1800_000);
+  const workingMinutes = (to: Date) => {
+    let total = 0;
+    for (let t = Math.ceil(now / 60_000) * 60_000; t < to.getTime(); t += 60_000) {
+      const p = vn(new Date(t)); const m = Number(p.hour) * 60 + Number(p.minute);
+      if (m >= 390 && m < 1320) total++;
+    }
+    return total;
+  };
+  while (Number(vn(at).hour) < 8 || Number(vn(at).hour) > 21 || workingMinutes(at) < 300) at = new Date(at.getTime() + 1800_000);
   const p = vn(at);
   return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}`, deliveryAt: at.toISOString(), deliveryStartAt: at.toISOString() };
 })();
@@ -196,7 +206,7 @@ if (!uri) {
     const flow = await import('../services/sales-proposal.service.js');
     const r = await freshRequest();
     const q1 = await flow.propose(r.requestId, offer(r.requestId, 1, 'SP_REQUOTE'), sales);
-    await flow.respondToProposal(r.requestId, r.accessToken, { action: 'accept', quoteId: q1.id });
+    // Luồng hiện tại: khách đồng ý là tự lên đơn, nên Sales chỉ sửa được phương án khi khách CHƯA đồng ý.
     const row = await requestRow(r.requestId);
     const q2 = await flow.propose(r.requestId, { ...offer(r.requestId, row.version, 'SP_REQUOTE'), shippingFee: 20000 }, sales);
     assert.equal(q2.summary.total, 420000);
@@ -205,19 +215,23 @@ if (!uri) {
     assert.equal((await requestRow(r.requestId)).acceptedQuoteId, null);
     await flow.respondToProposal(r.requestId, r.accessToken, { action: 'decline', quoteId: q2.id });
     assert.equal((await requestRow(r.requestId)).status, service.REQUEST_STATUS.processing);
+    // Sau khi khách đồng ý, yêu cầu đã thành đơn nên không còn sửa được phương án.
+    const q3 = await flow.propose(r.requestId, offer(r.requestId, (await requestRow(r.requestId)).version, 'SP_REQUOTE'), sales);
+    await flow.respondToProposal(r.requestId, r.accessToken, { action: 'accept', quoteId: q3.id });
+    await assert.rejects(flow.propose(r.requestId, offer(r.requestId, (await requestRow(r.requestId)).version, 'SP_REQUOTE'), sales), /không thể sửa phương án/);
   });
   test('catalog stock lost after consent: conversion fails, leaves request and payment untouched', async () => {
     const flow = await import('../services/sales-proposal.service.js');
     const r = await freshRequest();
     const q = await flow.propose(r.requestId, offer(r.requestId, 1, 'SP_RACE'), sales);
-    await flow.respondToProposal(r.requestId, r.accessToken, { action: 'accept', quoteId: q.id });
     await checkout([{ productId: 'SP_RACE', quantity: 1 }]);
+    // Quy tắc hiện tại: thiếu tồn không chặn chốt đơn. Đơn vẫn được tạo, không giữ hàng ngay mà lập nhu cầu chờ hàng.
+    await flow.respondToProposal(r.requestId, r.accessToken, { action: 'accept', quoteId: q.id });
     const row = await requestRow(r.requestId);
-    await assert.rejects(flow.convertProposal(r.requestId, { quoteId: q.id, version: row.version }, sales), /Không đủ hàng/);
-    assert.equal((await requestRow(r.requestId)).orderId, undefined);
-    assert.equal((await requestRow(r.requestId)).status, service.REQUEST_STATUS.accepted);
-    await service.updateSalesRequest(r.requestId, { action: 'reject', version: row.version, note: 'Không còn nguồn hoa kịp lịch, khách dừng yêu cầu.' }, sales);
-    await assert.rejects(flow.convertProposal(r.requestId, { quoteId: q.id, version: row.version + 1 }, sales));
+    assert.equal(row.status, service.REQUEST_STATUS.pendingPayment);
+    assert.ok(row.orderId || row.orderResult?.orderId);
+    const orderId = row.orderId || row.orderResult.orderId;
+    assert.equal(await (await mongo.getCollection<any>('GIU_TON')).countDocuments({ DON_HANG_ID: orderId, LOAI_DOI_TUONG: 'THANH_PHAM' }), 0);
   });
   test('custom six roses plus other flowers: server prices materials, preserves picture and reserves exact dynamic BOM', async () => {
     const flow = await import('../services/sales-proposal.service.js');
@@ -247,10 +261,12 @@ if (!uri) {
     const flow = await import('../services/sales-proposal.service.js');
     const r = await freshRequest();
     const q = await flow.propose(r.requestId, offer(r.requestId, 1, 'SP_BOMCHANGE'), sales);
-    await flow.respondToProposal(r.requestId, r.accessToken, { action: 'accept', quoteId: q.id });
+    // Công thức đổi trước khi khách đồng ý: bước đồng ý (tự lên đơn) bị chặn, yêu cầu không có đơn.
     await (await mongo.getCollection<any>('CONG_THUC_SAN_PHAM')).insertOne({ SAN_PHAM_ID: 'SP_BOMCHANGE', NGUYEN_VAT_LIEU_ID: 'MIX', SO_LUONG_CAN: 3 });
+    await assert.rejects(flow.respondToProposal(r.requestId, r.accessToken, { action: 'accept', quoteId: q.id }), /Công thức/);
     const row = await requestRow(r.requestId);
-    await assert.rejects(flow.convertProposal(r.requestId, { quoteId: q.id, version: row.version }, sales), /Công thức/);
+    assert.equal(row.orderId, undefined);
+    assert.notEqual(row.status, service.REQUEST_STATUS.pendingPayment);
   });
   test('request chat is private, retry-safe, and a chat OK does not count as proposal consent', async () => {
     const flow = await import('../services/sales-proposal.service.js');
@@ -291,17 +307,18 @@ if (!uri) {
       const staff = await (await mongo.getCollection<any>('NHAN_VIEN')).findOne({ NHAN_VIEN_ID: sales.NHAN_VIEN_ID });
       const staffSession = await (await import('../services/order-access.service.js')).createStaffAccess(staff);
       const admin = { Authorization: `Bearer ${staffSession.accessToken}`, 'Content-Type': 'application/json' };
-      const customer = { 'x-request-token': r.accessToken, 'Content-Type': 'application/json' };
+      const ownerAccess = await (await import('../services/order-access.service.js')).createRequestAccess(r.requestId, undefined as any); // token riêng của yêu cầu (ra_…), được phép đồng ý phương án
+      const customer = { 'x-request-token': ownerAccess.accessToken, 'Content-Type': 'application/json' };
       assert.equal((await fetch(`${base}/admin/order-requests`, { headers: { 'x-admin-role': 'Admin' } })).status, 401);
       const list = await (await fetch(`${base}/admin/order-requests`, { headers: admin })).json() as any;
       assert.equal(list.requests.every((x: any) => !x.tokenHash), true);
-      const choices = await (await fetch(`${base}/admin/order-requests/${r.requestId}/options`, { headers: admin })).json() as any;
+      const choices = await (await fetch(`${base}/admin/order-requests/${r.requestId}/options?search=SP_HTTP`, { headers: admin })).json() as any;
       assert.ok(choices.products.some((p: any) => p.id === 'SP_HTTP' && p.finished === 1));
       const proposalRes = await fetch(`${base}/admin/order-requests/${r.requestId}/proposal`, { method: 'POST', headers: admin, body: JSON.stringify(offer(r.requestId, 1, 'SP_HTTP')) });
       assert.equal(proposalRes.status, 200);
       const proposal = await proposalRes.json() as any;
       assert.equal((await fetch(`${base}/orders/requests/${r.requestId}/respond`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ quoteId: proposal.id, action: 'accept' }) })).status, 401);
-      assert.equal((await fetch(`${base}/orders/requests/${r.requestId}/respond`, { method: 'POST', headers: customer, body: JSON.stringify({ quoteId: proposal.id, action: 'accept' }) })).status, 200);
+      { const acc = await fetch(`${base}/orders/requests/${r.requestId}/respond`, { method: 'POST', headers: customer, body: JSON.stringify({ quoteId: proposal.id, action: 'accept' }) }); assert.equal(acc.status, 200, await acc.clone().text()); }
       const row = await requestRow(r.requestId);
       const convert = await fetch(`${base}/admin/order-requests/${r.requestId}/convert`, { method: 'POST', headers: admin, body: JSON.stringify({ quoteId: proposal.id, version: row.version }) });
       assert.equal(convert.status, 200);
@@ -326,7 +343,7 @@ if (!uri) {
     const now = new Date('2026-10-28T03:00:00Z');
     const row = { status: service.REQUEST_STATUS.processing, delivery: { date: '28/10/2026', time: '11:00' } };
     assert.equal(requestWorkflow(row, now).urgency, 'urgent');
-    assert.match(requestWorkflow(row, now).nextAction, /Gọi/);
+    assert.match(requestWorkflow(row, now).nextAction, /Kiểm tra kho.*liên hệ khách/);
     assert.equal(requestWorkflow({ ...row, delivery: { date: '2026-10-30', time: '11:00' } }, now).urgency, 'scheduled');
     const overdue = requestWorkflow({ ...row, delivery: { date: '2026-10-27', time: '11:00' } }, now);
     assert.equal(overdue.scheduleExpired, true);
@@ -352,17 +369,20 @@ if (!uri) {
     const row = await requestRow(r.requestId); assert.equal(row.acceptance.via, 'phone'); assert.equal(row.acceptance.total, 400000);
     const order = await flow.convertProposal(r.requestId, { version: row.version, quoteId: q.id }, sales);
     assert.equal(order.paymentAmount, 100000);
-    await assert.rejects(flow.customerChangeRequest(r.requestId, r.accessToken, { action: 'cancel' }));
+    // Đồng ý qua điện thoại cũng tự lên đơn: chưa thanh toán thì khách vẫn hủy được, đơn bị hủy theo.
     assert.ok((await service.getPublicRequest(r.requestId, r.accessToken)).orderSummary);
+    await flow.customerChangeRequest(r.requestId, r.accessToken, { action: 'cancel' });
+    assert.equal((await service.getPublicRequest(r.requestId, r.accessToken)).status, service.REQUEST_STATUS.cancelled);
   });
   test('customer reschedule revokes consent; quote revision increases; cancellation creates no order', async () => {
     const flow = await import('../services/sales-proposal.service.js'); const r = await freshRequest();
     const q = await flow.propose(r.requestId, offer(r.requestId, 1, 'SP_REQUOTE'), sales);
-    await flow.respondToProposal(r.requestId, r.accessToken, { action: 'accept', quoteId: q.id });
+    // Đổi lịch khi khách chưa đồng ý phương án: phương án cũ bị thu hồi, Sales phải báo giá lại.
     await assert.rejects(flow.customerChangeRequest(r.requestId, '0'.repeat(64), { action: 'cancel' }));
     await assert.rejects(flow.customerChangeRequest(r.requestId, r.accessToken, { action: 'reschedule', date: '2099-02-31', time: '11:00' }));
     await flow.customerChangeRequest(r.requestId, r.accessToken, { action: 'reschedule', date: '2099-11-02', time: '11:00' });
     const row = await requestRow(r.requestId); assert.equal(row.quote, null); assert.equal(row.acceptedQuoteId, null);
+    await assert.rejects(flow.respondToProposal(r.requestId, r.accessToken, { action: 'accept', quoteId: q.id }), /thay đổi/);
     await assert.rejects(flow.convertProposal(r.requestId, { quoteId: q.id, version: row.version }, sales));
     const q2 = await flow.propose(r.requestId, offer(r.requestId, row.version, 'SP_REQUOTE'), sales); assert.equal(q2.revision, q.revision + 1);
     await flow.customerChangeRequest(r.requestId, r.accessToken, { action: 'cancel' });
@@ -371,10 +391,13 @@ if (!uri) {
     assert.equal((await requestRow(r.requestId)).orderId, undefined);
   });
 
+  // Yêu cầu gấp thật: còn 90 phút tới lịch giao (lịch đã qua không còn là khẩn cấp).
+  const urgentSoon = () => { const d = new Date(Date.now() + 90 * 60_000); const f = (o: any) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hourCycle: 'h23', ...o }).format(d);
+    return { date: f({ day: '2-digit', month: '2-digit', year: 'numeric' }), time: f({ hour: '2-digit', minute: '2-digit' }) }; };
   test('urgent request is ranked before pagination, ahead of more than twenty scheduled requests', async () => {
     const col = await mongo.getCollection<any>(service.REQUESTS);
     await col.insertMany(Array.from({length:25}, (_,i)=>({_id:'QUEUE'+i,requestId:'QUEUE'+i,status:service.REQUEST_STATUS.waiting,delivery:{date:'2099-12-31',time:'12:00'},createdAt:new Date(),tokenHash:'private'})));
-    await col.insertOne({_id:'URGENT_OLD',requestId:'URGENT_OLD',status:service.REQUEST_STATUS.waiting,delivery:{date:'01/01/2020',time:'12:00'},createdAt:new Date(0),tokenHash:'private'});
+    await col.insertOne({_id:'URGENT_OLD',requestId:'URGENT_OLD',status:service.REQUEST_STATUS.waiting,delivery:urgentSoon(),createdAt:new Date(0),tokenHash:'private'});
     const { listRequests } = await import('../controllers/order-request.js');
     const response:any = { status(){return this;}, json(value:any){this.data=value;} };
     await listRequests({query:{page:'1',status:service.REQUEST_STATUS.waiting}} as any,response);
