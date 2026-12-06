@@ -1163,8 +1163,9 @@
 .promotion-page .search-box input { font-size: 13px; background: transparent; }
 .promotion-page .tool-btn { height: 38px; min-width: 38px; padding: 0 14px; border: 1px solid #d9dee5; border-radius: 8px; background: #fff; color: #4d5968; font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .promotion-page .tool-btn:hover { border-color: #731919; color: #731919; background: #fff; }
-.promotion-page .tool-btn.add-btn { width: 40px; height: 40px; padding: 0; border-color: #d1d5db; color: #6b7280; }
+.promotion-page .tool-btn.add-btn { width: auto; min-width: 0; height: 38px; padding: 0 14px; gap: 8px; flex-shrink: 0; white-space: nowrap; border-color: #d1d5db; color: #6b7280; }
 .promotion-page .tool-btn.add-btn i { font-size: 16px; }
+.promotion-page .tool-btn.add-btn span { font-size: 13px; font-weight: 600; }
 .promotion-page .export-btn { height: 38px; padding: 0 14px; border: 1px solid #731919; border-radius: 8px; background: #731919; color: #fff; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
 .promotion-page .export-btn:hover { background: #5c1414; color: #fff; }
 .promotion-page .dropdown-menu { border: 1px solid #ececec; border-radius: 10px; box-shadow: 0 10px 25px rgba(0, 0, 0, .12); }
